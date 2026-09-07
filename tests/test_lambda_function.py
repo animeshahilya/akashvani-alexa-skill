@@ -6,8 +6,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import lambda_function
 from lambda_function import (
-    find_station, fetch_stations, find_backup_url, _normalize_spoken_numbers, pick_random_station,
-    find_stations_by_language,
+    find_station, fetch_stations, find_backup_url, find_stream_url, _normalize_spoken_numbers,
+    pick_random_station, find_stations_by_language, resolve_selection_index,
 )
 
 
@@ -243,7 +243,7 @@ def test_find_backup_url_no_matching_station():
     assert find_backup_url(stations, "Some Other Station") is None
 
 
-def _build_playback_failed_handler_input(token, extra_stations=None, monkeypatch=None):
+def _build_playback_failed_handler_input(token, extra_stations=None, monkeypatch=None, error_type=None):
     """Real ask-sdk-model objects, not duck-typed fakes - catches API mismatches a hand-rolled
     stub would silently hide. AudioPlayer requests have no session, matching real device behavior."""
     from ask_sdk_core.attributes_manager import AttributesManager
@@ -260,7 +260,7 @@ def _build_playback_failed_handler_input(token, extra_stations=None, monkeypatch
 
     request = PlaybackFailedRequest(
         current_playback_state=AudioPlayerState(token=token),
-        error=Error(message="simulated failure"),
+        error=Error(message="simulated failure", object_type=error_type),
     )
     envelope = RequestEnvelope(version="1.0", session=None, request=request)
     return HandlerInput(request_envelope=envelope, attributes_manager=AttributesManager(envelope))
@@ -389,3 +389,444 @@ def test_yes_intent_when_suggested_station_no_longer_available(monkeypatch):
     response = lambda_function.YesIntentHandler().handle(handler_input)
 
     assert not response.directives
+
+
+# --- fetch_stations retry/backoff tuning ---
+
+def test_fetch_stations_retries_then_succeeds_on_a_later_attempt(monkeypatch):
+    lambda_function._stations_cache["data"] = None
+    lambda_function._stations_cache["fetched_at"] = 0.0
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'[{"name": "Recovered Station", "stream_url": "https://example.com/r.mp3"}]'
+
+    call_count = {"n": 0}
+
+    def flaky_urlopen(req, timeout=5):
+        call_count["n"] += 1
+        if call_count["n"] < 2:
+            raise TimeoutError("simulated transient blip")
+        return FakeResponse()
+
+    monkeypatch.setattr(lambda_function.urllib.request, "urlopen", flaky_urlopen)
+
+    result = fetch_stations()
+
+    assert call_count["n"] == 2, "should recover on a later attempt instead of giving up after one failure"
+    assert result[0]["name"] == "Recovered Station"
+
+
+def test_fetch_stations_total_attempts_stay_bounded(monkeypatch):
+    # Regression guard: however many attempts _FETCH_ATTEMPT_TIMEOUTS grows to, this loop must
+    # never retry forever - a voice interaction has a hard, short total time budget.
+    lambda_function._stations_cache["data"] = None
+    lambda_function._stations_cache["fetched_at"] = 0.0
+
+    call_count = {"n": 0}
+
+    def always_fails(req, timeout=5):
+        call_count["n"] += 1
+        raise TimeoutError("simulated network failure")
+
+    monkeypatch.setattr(lambda_function.urllib.request, "urlopen", always_fails)
+
+    fetch_stations()
+
+    assert call_count["n"] == len(lambda_function._FETCH_ATTEMPT_TIMEOUTS)
+
+
+# --- find_stream_url ---
+
+def test_find_stream_url_present():
+    stations = [{"name": "AIR Malayalam", "stream_url": "https://x.example/main.mp3"}]
+    assert find_stream_url(stations, "AIR Malayalam") == "https://x.example/main.mp3"
+
+
+def test_find_stream_url_no_matching_station():
+    stations = [{"name": "AIR Malayalam", "stream_url": "https://x.example/main.mp3"}]
+    assert find_stream_url(stations, "Some Other Station") is None
+
+
+# --- resolve_selection_index ---
+
+def test_resolve_selection_index_from_number_slot():
+    from ask_sdk_model import Slot
+    assert resolve_selection_index(None, Slot(name="number", value="2")) == 1
+
+
+def test_resolve_selection_index_from_ordinal_word():
+    from ask_sdk_model import Slot
+    assert resolve_selection_index(Slot(name="ordinal", value="first"), None) == 0
+    assert resolve_selection_index(Slot(name="ordinal", value="Second"), None) == 1
+    assert resolve_selection_index(Slot(name="ordinal", value="third"), None) == 2
+
+
+def test_resolve_selection_index_from_ordinal_digit_suffix():
+    from ask_sdk_model import Slot
+    assert resolve_selection_index(Slot(name="ordinal", value="1st"), None) == 0
+    assert resolve_selection_index(Slot(name="ordinal", value="2nd"), None) == 1
+
+
+def test_resolve_selection_index_number_slot_preferred_over_ordinal():
+    from ask_sdk_model import Slot
+    assert resolve_selection_index(Slot(name="ordinal", value="first"), Slot(name="number", value="3")) == 2
+
+
+def test_resolve_selection_index_unrecognized_value_returns_none():
+    from ask_sdk_model import Slot
+    assert resolve_selection_index(Slot(name="ordinal", value="banana"), None) is None
+    assert resolve_selection_index(None, Slot(name="number", value="not a number")) is None
+
+
+def test_resolve_selection_index_no_slots_returns_none():
+    assert resolve_selection_index(None, None) is None
+
+
+# --- AudioPlayer.PlaybackFailed: transient same-URL retry before backup ---
+
+def test_playback_failed_transient_error_retries_same_url_before_backup(monkeypatch):
+    handler_input = _build_playback_failed_handler_input(
+        "AIR Malayalam", monkeypatch=monkeypatch, error_type="MEDIA_ERROR_SERVICE_UNAVAILABLE"
+    )
+    response = lambda_function.AudioPlayerEventHandler().handle(handler_input)
+
+    directives = response.directives
+    assert directives and len(directives) == 1
+    stream = directives[0].audio_item["stream"]
+    assert stream["url"] == "https://x.example/main.mp3"  # same URL, not the backup
+    assert stream["token"] == "AIR Malayalam::retry"
+
+
+def test_playback_failed_non_transient_error_skips_retry_goes_straight_to_backup(monkeypatch):
+    handler_input = _build_playback_failed_handler_input(
+        "AIR Malayalam", monkeypatch=monkeypatch, error_type="MEDIA_ERROR_INVALID_REQUEST"
+    )
+    response = lambda_function.AudioPlayerEventHandler().handle(handler_input)
+
+    directives = response.directives
+    assert directives and len(directives) == 1
+    stream = directives[0].audio_item["stream"]
+    assert stream["url"] == "https://x.example/backup.mp3"
+    assert stream["token"] == "AIR Malayalam::backup"
+
+
+def test_playback_failed_retry_attempt_failing_falls_to_backup(monkeypatch):
+    # The retry itself just failed (token already carries "::retry") - next is the backup_url,
+    # not a second same-URL retry (that would let a persistently broken stream loop forever).
+    handler_input = _build_playback_failed_handler_input(
+        "AIR Malayalam::retry", monkeypatch=monkeypatch, error_type="MEDIA_ERROR_SERVICE_UNAVAILABLE"
+    )
+    response = lambda_function.AudioPlayerEventHandler().handle(handler_input)
+
+    directives = response.directives
+    assert directives and len(directives) == 1
+    stream = directives[0].audio_item["stream"]
+    assert stream["url"] == "https://x.example/backup.mp3"
+    assert stream["token"] == "AIR Malayalam::backup"
+
+
+def test_playback_failed_retry_attempt_failing_with_no_backup_gives_up(monkeypatch):
+    handler_input = _build_playback_failed_handler_input(
+        "No Backup Station::retry", monkeypatch=monkeypatch, error_type="MEDIA_ERROR_SERVICE_UNAVAILABLE"
+    )
+    response = lambda_function.AudioPlayerEventHandler().handle(handler_input)
+
+    assert not response.directives
+    assert "No Backup Station" in response.output_speech.ssml
+    assert "::retry" not in response.output_speech.ssml
+
+
+def test_playback_failed_backup_attempt_never_retries_again_even_if_transient(monkeypatch):
+    # Strict ordering guarantee: once a backup_url attempt itself fails, that's the end of the
+    # line - never a third attempt, regardless of what error type comes back.
+    handler_input = _build_playback_failed_handler_input(
+        "AIR Malayalam::backup", monkeypatch=monkeypatch, error_type="MEDIA_ERROR_SERVICE_UNAVAILABLE"
+    )
+    response = lambda_function.AudioPlayerEventHandler().handle(handler_input)
+
+    assert not response.directives
+    assert "AIR Malayalam" in response.output_speech.ssml
+
+
+def test_playback_failed_transient_error_but_station_unknown_falls_through_to_backup_check(monkeypatch):
+    # find_stream_url() has nothing to retry with (station isn't in the catalog at all) - must
+    # not crash, should fall through to the backup_url check same as any other case.
+    handler_input = _build_playback_failed_handler_input(
+        "Totally Unknown Station", monkeypatch=monkeypatch, error_type="MEDIA_ERROR_UNKNOWN"
+    )
+    response = lambda_function.AudioPlayerEventHandler().handle(handler_input)
+
+    assert not response.directives
+    assert "Totally Unknown Station" in response.output_speech.ssml
+
+
+# --- PlayStationIntent stores pending_options for SelectOptionIntent to resolve ---
+
+def test_play_station_intent_stores_pending_options_on_ambiguous_match(monkeypatch):
+    from ask_sdk_model import Slot
+
+    stations = [
+        {"name": "Radio Mirchi Delhi", "stream_url": "https://example.com/a.mp3"},
+        {"name": "Radio Mirchi Mumbai", "stream_url": "https://example.com/b.mp3"},
+    ]
+    handler_input = _build_intent_handler_input(
+        "PlayStationIntent",
+        stations=stations,
+        monkeypatch=monkeypatch,
+        slots={"station_name": Slot(name="station_name", value="Radio Mirchi")},
+    )
+    response = lambda_function.PlayStationIntentHandler().handle(handler_input)
+
+    assert not response.directives
+    pending = handler_input.attributes_manager.session_attributes.get("pending_options")
+    assert pending == [
+        {"name": "Radio Mirchi Delhi", "stream_url": "https://example.com/a.mp3"},
+        {"name": "Radio Mirchi Mumbai", "stream_url": "https://example.com/b.mp3"},
+    ]
+
+
+# --- SelectOptionIntent ---
+
+def test_select_option_intent_plays_ordinal_choice(monkeypatch):
+    from ask_sdk_model import Slot
+
+    pending = [
+        {"name": "Radio Mirchi Delhi", "stream_url": "https://example.com/a.mp3"},
+        {"name": "Radio Mirchi Mumbai", "stream_url": "https://example.com/b.mp3"},
+    ]
+    handler_input = _build_intent_handler_input(
+        "SelectOptionIntent",
+        session_attributes={"pending_options": pending},
+        stations=[],
+        monkeypatch=monkeypatch,
+        slots={"ordinal": Slot(name="ordinal", value="second"), "number": None},
+    )
+    response = lambda_function.SelectOptionIntentHandler().handle(handler_input)
+
+    directives = response.directives
+    assert directives and len(directives) == 1
+    stream = directives[0].audio_item["stream"]
+    assert stream["url"] == "https://example.com/b.mp3"
+    assert stream["token"] == "Radio Mirchi Mumbai"
+
+
+def test_select_option_intent_plays_number_choice(monkeypatch):
+    from ask_sdk_model import Slot
+
+    pending = [
+        {"name": "Radio Mirchi Delhi", "stream_url": "https://example.com/a.mp3"},
+        {"name": "Radio Mirchi Mumbai", "stream_url": "https://example.com/b.mp3"},
+    ]
+    handler_input = _build_intent_handler_input(
+        "SelectOptionIntent",
+        session_attributes={"pending_options": pending},
+        stations=[],
+        monkeypatch=monkeypatch,
+        slots={"number": Slot(name="number", value="1")},
+    )
+    response = lambda_function.SelectOptionIntentHandler().handle(handler_input)
+
+    directives = response.directives
+    stream = directives[0].audio_item["stream"]
+    assert stream["url"] == "https://example.com/a.mp3"
+
+
+def test_select_option_intent_with_no_pending_options_asks_which_station(monkeypatch):
+    handler_input = _build_intent_handler_input(
+        "SelectOptionIntent", stations=[], monkeypatch=monkeypatch, slots={}
+    )
+    response = lambda_function.SelectOptionIntentHandler().handle(handler_input)
+
+    assert not response.directives
+
+
+def test_select_option_intent_out_of_range_index_asks_again(monkeypatch):
+    from ask_sdk_model import Slot
+
+    pending = [{"name": "Radio Mirchi Delhi", "stream_url": "https://example.com/a.mp3"}]
+    handler_input = _build_intent_handler_input(
+        "SelectOptionIntent",
+        session_attributes={"pending_options": pending},
+        stations=[],
+        monkeypatch=monkeypatch,
+        slots={"number": Slot(name="number", value="5")},
+    )
+    response = lambda_function.SelectOptionIntentHandler().handle(handler_input)
+
+    assert not response.directives
+
+
+# --- WhatIsPlayingIntent ---
+
+def test_what_is_playing_intent_speaks_current_station(monkeypatch):
+    handler_input = _build_intent_handler_input(
+        "WhatIsPlayingIntent",
+        session_attributes={"last_station_name": "Vividh Bharati"},
+        stations=[],
+        monkeypatch=monkeypatch,
+    )
+    response = lambda_function.WhatIsPlayingIntentHandler().handle(handler_input)
+
+    assert not response.directives
+    assert "Vividh Bharati" in response.output_speech.ssml
+
+
+def test_what_is_playing_intent_with_nothing_playing(monkeypatch):
+    handler_input = _build_intent_handler_input(
+        "WhatIsPlayingIntent", stations=[], monkeypatch=monkeypatch
+    )
+    response = lambda_function.WhatIsPlayingIntentHandler().handle(handler_input)
+
+    assert not response.directives
+
+
+# --- AnotherStationIntent ---
+
+LANGUAGE_POOL_STATIONS = [
+    {"name": "Hindi Station A", "language": "Hindi", "stream_url": "https://example.com/a.mp3"},
+    {"name": "Hindi Station B", "language": "Hindi", "stream_url": "https://example.com/b.mp3"},
+    {"name": "Tamil Station C", "language": "Tamil", "stream_url": "https://example.com/c.mp3"},
+]
+
+
+def test_another_station_intent_prefers_last_language_pool(monkeypatch):
+    handler_input = _build_intent_handler_input(
+        "AnotherStationIntent",
+        session_attributes={"last_station_name": "Hindi Station A", "last_language": "Hindi"},
+        stations=LANGUAGE_POOL_STATIONS,
+        monkeypatch=monkeypatch,
+    )
+    response = lambda_function.AnotherStationIntentHandler().handle(handler_input)
+
+    directives = response.directives
+    stream = directives[0].audio_item["stream"]
+    assert stream["token"] == "Hindi Station B"  # the only other Hindi station, never the current one
+    assert handler_input.attributes_manager.session_attributes.get("last_language") == "Hindi"
+
+
+def test_another_station_intent_falls_back_to_random_without_a_language(monkeypatch):
+    handler_input = _build_intent_handler_input(
+        "AnotherStationIntent",
+        session_attributes={"last_station_name": "Hindi Station A"},
+        stations=LANGUAGE_POOL_STATIONS,
+        monkeypatch=monkeypatch,
+    )
+    response = lambda_function.AnotherStationIntentHandler().handle(handler_input)
+
+    directives = response.directives
+    stream = directives[0].audio_item["stream"]
+    assert stream["token"] != "Hindi Station A"
+
+
+def test_another_station_intent_falls_back_when_language_pool_exhausted(monkeypatch):
+    # last_language is Tamil but there's only the one Tamil station (the current one) - must fall
+    # back to the full catalog rather than getting stuck with nothing to offer.
+    handler_input = _build_intent_handler_input(
+        "AnotherStationIntent",
+        session_attributes={"last_station_name": "Tamil Station C", "last_language": "Tamil"},
+        stations=LANGUAGE_POOL_STATIONS,
+        monkeypatch=monkeypatch,
+    )
+    response = lambda_function.AnotherStationIntentHandler().handle(handler_input)
+
+    directives = response.directives
+    assert directives and len(directives) == 1
+    stream = directives[0].audio_item["stream"]
+    assert stream["token"] != "Tamil Station C"
+
+
+def test_another_station_intent_with_no_stations_available(monkeypatch):
+    handler_input = _build_intent_handler_input(
+        "AnotherStationIntent", stations=[], monkeypatch=monkeypatch
+    )
+    response = lambda_function.AnotherStationIntentHandler().handle(handler_input)
+
+    assert not response.directives
+
+
+def test_amazon_next_intent_routed_to_another_station_handler():
+    assert lambda_function.AnotherStationIntentHandler().can_handle(
+        _build_intent_handler_input("AMAZON.NextIntent", stations=[])
+    )
+
+
+# --- GoBackIntent ---
+
+def test_go_back_intent_with_no_history_asks_which_station(monkeypatch):
+    handler_input = _build_intent_handler_input(
+        "GoBackIntent", stations=[], monkeypatch=monkeypatch
+    )
+    response = lambda_function.GoBackIntentHandler().handle(handler_input)
+
+    assert not response.directives
+
+
+def test_go_back_intent_plays_previous_station(monkeypatch):
+    history = [{"name": "Old Station", "stream_url": "https://example.com/old.mp3"}]
+    handler_input = _build_intent_handler_input(
+        "GoBackIntent",
+        session_attributes={"last_station_name": "Current Station", "last_stream_url": "https://example.com/cur.mp3", "station_history": history},
+        stations=[],
+        monkeypatch=monkeypatch,
+    )
+    response = lambda_function.GoBackIntentHandler().handle(handler_input)
+
+    directives = response.directives
+    assert directives and len(directives) == 1
+    stream = directives[0].audio_item["stream"]
+    assert stream["url"] == "https://example.com/old.mp3"
+    assert stream["token"] == "Old Station"
+
+
+def test_amazon_previous_intent_routed_to_go_back_handler():
+    assert lambda_function.GoBackIntentHandler().can_handle(
+        _build_intent_handler_input("AMAZON.PreviousIntent", stations=[])
+    )
+
+
+# --- _play_response session bookkeeping (history stack, language tracking, pending_options clear) ---
+
+def test_play_response_pushes_previous_station_onto_history(monkeypatch):
+    handler_input = _build_intent_handler_input("PlayStationIntent", stations=[], monkeypatch=monkeypatch)
+
+    lambda_function._play_response(handler_input, {"name": "A", "stream_url": "urlA"}, "playing A")
+    lambda_function._play_response(handler_input, {"name": "B", "stream_url": "urlB"}, "playing B")
+
+    session_attr = handler_input.attributes_manager.session_attributes
+    assert session_attr["last_station_name"] == "B"
+    assert session_attr["station_history"] == [{"name": "A", "stream_url": "urlA"}]
+
+
+def test_play_response_clears_pending_options_and_sets_language(monkeypatch):
+    handler_input = _build_intent_handler_input(
+        "PlayStationIntent",
+        session_attributes={"pending_options": [{"name": "Stale", "stream_url": "x"}]},
+        stations=[],
+        monkeypatch=monkeypatch,
+    )
+
+    lambda_function._play_response(handler_input, {"name": "A", "stream_url": "urlA"}, "playing A", language="Hindi")
+
+    session_attr = handler_input.attributes_manager.session_attributes
+    assert session_attr["pending_options"] is None
+    assert session_attr["last_language"] == "Hindi"
+
+
+def test_play_response_clears_language_when_not_passed(monkeypatch):
+    handler_input = _build_intent_handler_input(
+        "PlayStationIntent",
+        session_attributes={"last_language": "Hindi"},
+        stations=[],
+        monkeypatch=monkeypatch,
+    )
+
+    lambda_function._play_response(handler_input, {"name": "A", "stream_url": "urlA"}, "playing A")
+
+    assert handler_input.attributes_manager.session_attributes["last_language"] is None

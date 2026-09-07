@@ -17,12 +17,25 @@ from ask_sdk_model.ui import SimpleCard
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-STATIONS_JSON_URL = "https://raw.githubusercontent.com/animeshahilya/akashvani-data/main/stations.json"
+STATIONS_JSON_URL = "https://tarang-origin.animeshh-pr.workers.dev/data/stations.json"
 
 # Lambda containers are reused across invocations ("warm start"), so this cache saves a ~380KB
 # fetch on every single utterance within the same warm container, not just within one session.
 _stations_cache = {"data": None, "fetched_at": 0.0}
 CACHE_TTL_SECONDS = 600
+
+
+# Alexa's own request timeout is roughly 8 seconds including TTS generation, so the fetch loop's
+# own worst case has to leave real room in that budget for everything else the Lambda still has to
+# do (JSON parsing, station matching, response-building, TTS synthesis). Three attempts sum to
+# 2 + 1 + 0.6 = 3.6s of network time, plus up to 0.6s of jittered backoff between them - ~4.2s
+# worst case, leaving comfortably more than half of Alexa's total budget for the rest of the
+# request. The Worker itself already does the heavy resilience lifting server-side (stale-while-
+# revalidate, its own GitHub-side fallback), so this loop only needs to ride out a short transient
+# blip on the Lambda-to-Worker hop, not a sustained outage. Timeouts shrink on later attempts (a
+# server that's slow to respond at all is less likely to suddenly become fast) so a doomed attempt
+# doesn't eat the same budget as the first.
+_FETCH_ATTEMPT_TIMEOUTS = (2, 1, 0.6)
 
 def fetch_stations():
     now = time.time()
@@ -30,10 +43,15 @@ def fetch_stations():
         return _stations_cache["data"]
 
     last_exception = None
-    for attempt in range(2):
+    for attempt, timeout in enumerate(_FETCH_ATTEMPT_TIMEOUTS):
+        if attempt > 0:
+            # A short jittered delay so a transient blip (e.g. a dropped packet) isn't immediately
+            # retried into the exact same failure - random.uniform, not a fixed sleep, so many
+            # concurrent cold starts retrying at once don't all hammer the Worker in lockstep.
+            time.sleep(random.uniform(0.1, 0.3))
         try:
             req = urllib.request.Request(STATIONS_JSON_URL, headers={"User-Agent": "akashvani-alexa-skill"})
-            with urllib.request.urlopen(req, timeout=5) as response:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
                 data = json.loads(response.read().decode("utf-8"))
             _stations_cache["data"] = data
             _stations_cache["fetched_at"] = now
@@ -150,6 +168,36 @@ def _normalize_spoken_numbers(text):
         i += 1
     return " ".join(out)
 
+# Covers the small range find_station() ever hands back (max_options=3, so nobody legitimately
+# needs to say "the ninth one") - a short hand-picked map rather than trying to derive ordinals
+# from _NUMBER_WORDS programmatically, since "first"/"second"/"third" aren't a regular
+# transformation of "one"/"two"/"three" the way twenty-four's compounding is.
+_ORDINAL_WORDS = {
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+    "1st": 1, "2nd": 2, "3rd": 3, "4th": 4, "5th": 5,
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+}
+
+def resolve_selection_index(ordinal_slot, number_slot):
+    """Turns whichever of SelectOptionIntent's two slots got filled ("the first one" -> an
+    AMAZON.Ordinal slot, "number two" -> an AMAZON.NUMBER slot) into a 0-based index, or None if
+    neither slot carries a value this function can make sense of. AMAZON.NUMBER is checked first
+    since its slot value is already a plain digit string ("2") with nothing left to interpret;
+    AMAZON.Ordinal's raw spoken value ("first", "1st") needs the word map above."""
+    if number_slot and number_slot.value:
+        try:
+            return int(number_slot.value) - 1
+        except ValueError:
+            pass
+    if ordinal_slot and ordinal_slot.value:
+        value = ordinal_slot.value.lower().strip()
+        if value in _ORDINAL_WORDS:
+            return _ORDINAL_WORDS[value] - 1
+        match = re.match(r"^(\d+)(?:st|nd|rd|th)?$", value)
+        if match:
+            return int(match.group(1)) - 1
+    return None
+
 def find_station(stations, requested_name, max_options=3):
     """Returns (matched_station, options).
 
@@ -208,12 +256,40 @@ def find_station(stations, requested_name, max_options=3):
 # punctuation that could plausibly appear in a scraped station name.
 _BACKUP_TOKEN_SUFFIX = "::backup"
 
+# Marks a stream token as already-a-same-URL-retry (see AudioPlayerEventHandler) - tried before
+# spending the one backup_url attempt, since a transient-looking error might just work a second
+# time and the backup URL (when one even exists) is a more precious, single-use fallback.
+_RETRY_TOKEN_SUFFIX = "::retry"
+
+# AudioPlayer Error.type values (confirmed against the installed ask_sdk_model 1.82.0's
+# ErrorType enum) that plausibly describe a transient/network-side blip rather than a real,
+# durable rejection of this specific stream - worth one same-URL retry before burning the
+# backup_url fallback. MEDIA_ERROR_INVALID_REQUEST (a real HTTP-level rejection - see
+# ALEXA_INCOMPATIBLE_STATIONS above for a confirmed real-world example) and
+# MEDIA_ERROR_INTERNAL_DEVICE_ERROR (the *device's* decoder/hardware, not the network - retrying
+# the same URL can't fix that) are deliberately excluded; for those, going straight to backup (or
+# straight to the "can't play this" message if there's no backup) is correct.
+_TRANSIENT_ERROR_TYPES = frozenset([
+    "MEDIA_ERROR_UNKNOWN",
+    "MEDIA_ERROR_SERVICE_UNAVAILABLE",
+    "MEDIA_ERROR_INTERNAL_SERVER_ERROR",
+])
+
 def find_backup_url(stations, station_name):
     """Returns the backup_url for a station name, or None if it doesn't have one. Most of the
     catalog doesn't (~126 of ~3100 do, per a live check of akashvani-data)."""
     for s in stations:
         if s.get("name") == station_name and s.get("backup_url"):
             return s["backup_url"]
+    return None
+
+def find_stream_url(stations, station_name):
+    """Returns the primary stream_url for a station name, or None if the station isn't in the
+    catalog at all - used for the same-URL retry, which needs the original URL back since only the
+    station name (not the URL) survives in the stream token."""
+    for s in stations:
+        if s.get("name") == station_name and s.get("stream_url"):
+            return s["stream_url"]
     return None
 
 def find_stations_by_language(stations, requested_language):
@@ -244,13 +320,39 @@ def pick_random_station(stations):
         return None
     return random.choice(available)
 
-def _play_response(handler_input, station, speech, card_title="Now Playing"):
+# How many previously-played stations "go back" can reach - session-scoped and small on purpose
+# (no DynamoDB persistence adapter is wired up in this repo, so this never needs to survive past
+# the current session anyway; a handful of stops is plenty for "no wait, go back to that one").
+_STATION_HISTORY_LIMIT = 5
+
+def _play_response(handler_input, station, speech, card_title="Now Playing", language=None):
+    """Every playback path funnels through here, which makes it the single right place for the
+    session-scoped bookkeeping every new intent below needs to read back later:
+
+    - station_history: a small stack of {name, stream_url} for "go back" - the station that was
+      playing *before* this call becomes reachable by GoBackIntent after this call.
+    - last_language: set only when this station was chosen via PlayLanguageIntent (or by
+      AnotherStationIntent staying within that language pool) - AnotherStationIntent reads this to
+      prefer staying in-language rather than going fully random. Any other play path passes
+      language=None, which correctly clears it - a plain "play X" or "go back" breaks that chain.
+    - pending_options: cleared unconditionally - once anything actually starts playing, a stale
+      disambiguation list from an earlier turn must never be replayed out of context.
+    """
     stream_url = station["stream_url"]
     station_name = station["name"]
 
     session_attr = handler_input.attributes_manager.session_attributes
+    prev_name = session_attr.get("last_station_name")
+    prev_url = session_attr.get("last_stream_url")
+    if prev_name and prev_url and prev_name != station_name:
+        history = session_attr.get("station_history") or []
+        history.append({"name": prev_name, "stream_url": prev_url})
+        session_attr["station_history"] = history[-_STATION_HISTORY_LIMIT:]
+
     session_attr["last_station_name"] = station_name
     session_attr["last_stream_url"] = stream_url
+    session_attr["last_language"] = language
+    session_attr["pending_options"] = None
     handler_input.attributes_manager.session_attributes = session_attr
 
     return (
@@ -346,11 +448,21 @@ class PlayStationIntentHandler(AbstractRequestHandler):
 
             if options:
                 names = [o["name"] for o in options]
+                # Stored so SelectOptionIntentHandler can resolve "the first one" / "number two"
+                # against this exact list - many of these catalog names are regional-language
+                # names an ASR mangles just as easily the second time, so asking the user to say
+                # one back verbatim is a much harder ask than letting them point at a position.
+                session_attr = handler_input.attributes_manager.session_attributes
+                session_attr["pending_options"] = [
+                    {"name": o["name"], "stream_url": o["stream_url"]} for o in options
+                ]
+                handler_input.attributes_manager.session_attributes = session_attr
+
                 if len(names) == 1:
-                    speech = f"I couldn't find an exact match for {station_slot.value}, but did you mean {names[0]}? Just say the name to play it."
+                    speech = f"I couldn't find an exact match for {station_slot.value}, but did you mean {names[0]}? Say yes, the name, or 'the first one' to play it."
                 else:
                     listed = ", ".join(names[:-1]) + f", or {names[-1]}"
-                    speech = f"I couldn't find an exact match for {station_slot.value}. Did you mean {listed}? Say one of those to play it."
+                    speech = f"I couldn't find an exact match for {station_slot.value}. Did you mean {listed}? Say the name, or something like 'the first one,' to play it."
                 return handler_input.response_builder.speak(speech).ask(speech).response
 
             speech = f"Hmm, I couldn't find a station called {station_slot.value}. Want to try another name, or say discover a station?"
@@ -416,7 +528,119 @@ class PlayLanguageIntentHandler(AbstractRequestHandler):
 
         station = random.choice(matches)
         speech = random.choice(self.PLAYING_PHRASES).format(name=station["name"], language=language_slot.value)
-        return _play_response(handler_input, station, speech)
+        return _play_response(handler_input, station, speech, language=language_slot.value)
+
+class SelectOptionIntentHandler(AbstractRequestHandler):
+    """Handles "the first one" / "number two" / "the second" right after PlayStationIntentHandler
+    has offered a short disambiguation list (session_attr["pending_options"]) - saying one of
+    those station names back verbatim is a hard ask for many catalog names an ASR mangles just as
+    easily the second time, so pointing at a position is offered as an alternative."""
+    def can_handle(self, handler_input):
+        return is_intent_name("SelectOptionIntent")(handler_input)
+
+    def handle(self, handler_input):
+        session_attr = handler_input.attributes_manager.session_attributes
+        pending_options = session_attr.get("pending_options")
+
+        if not pending_options:
+            speech = "Sorry, I don't have a list of options to choose from right now. Which station would you like?"
+            return handler_input.response_builder.speak(speech).ask(speech).response
+
+        slots = handler_input.request_envelope.request.intent.slots
+        index = resolve_selection_index(slots.get("ordinal"), slots.get("number"))
+
+        if index is None or index < 0 or index >= len(pending_options):
+            names = [o["name"] for o in pending_options]
+            listed = names[0] if len(names) == 1 else ", ".join(names[:-1]) + f", or {names[-1]}"
+            speech = f"Sorry, I didn't catch which one. Did you mean {listed}? Say the name, or something like 'the first one.'"
+            return handler_input.response_builder.speak(speech).ask(speech).response
+
+        chosen = pending_options[index]
+        speech = f"Playing {chosen['name']}."
+        return _play_response(handler_input, chosen, speech)
+
+class WhatIsPlayingIntentHandler(AbstractRequestHandler):
+    """Handles "what's playing" / "what station is this" - purely informational, so unlike every
+    intent above it never touches playback (no Stop/Play directive, just .speak()) - matches the
+    non-intrusive pattern other informational responses in this file already use."""
+    def can_handle(self, handler_input):
+        return is_intent_name("WhatIsPlayingIntent")(handler_input)
+
+    def handle(self, handler_input):
+        station_name = handler_input.attributes_manager.session_attributes.get("last_station_name")
+        if not station_name:
+            speech = "I'm not playing anything right now. Which station would you like?"
+            return handler_input.response_builder.speak(speech).ask(speech).response
+
+        speech = f"You're listening to {station_name}."
+        return handler_input.response_builder.speak(speech).response
+
+class AnotherStationIntentHandler(AbstractRequestHandler):
+    """Handles "another station" / "next station" / "something else," and AMAZON.NextIntent -
+    NextIntent has no real track-list semantics for a live-radio AudioPlayer skill, so "give me a
+    different station" is the closest sensible meaning here.
+
+    A little smarter than a pure random pick: if the current station came from PlayLanguageIntent
+    (session_attr["last_language"], set by _play_response), this prefers another station from that
+    same language pool before falling back to pick_random_station()'s full catalog - someone who
+    asked for Hindi radio and says "another one" almost certainly still wants Hindi radio."""
+    PLAYING_PHRASES = ["How about {name}?", "Here's {name}.", "Switching to {name}."]
+
+    def can_handle(self, handler_input):
+        return (is_intent_name("AnotherStationIntent")(handler_input) or
+                is_intent_name("AMAZON.NextIntent")(handler_input))
+
+    def handle(self, handler_input):
+        session_attr = handler_input.attributes_manager.session_attributes
+        current_name = session_attr.get("last_station_name")
+        last_language = session_attr.get("last_language")
+        stations = fetch_stations()
+
+        pool = None
+        language = None
+        if last_language:
+            language_matches = [s for s in find_stations_by_language(stations, last_language) if s.get("name") != current_name]
+            if language_matches:
+                pool = language_matches
+                language = last_language
+
+        if pool is None:
+            available = [s for s in stations if s.get("name") not in _UNPLAYABLE_STATIONS and s.get("name") != current_name]
+            if not available:
+                available = [s for s in stations if s.get("name") not in _UNPLAYABLE_STATIONS]
+            pool = available
+
+        if not pool:
+            speech = "Sorry, I couldn't find another station to play right now."
+            return handler_input.response_builder.speak(speech).response
+
+        station = random.choice(pool)
+        speech = random.choice(self.PLAYING_PHRASES).format(name=station["name"])
+        return _play_response(handler_input, station, speech, language=language)
+
+class GoBackIntentHandler(AbstractRequestHandler):
+    """Handles "go back" / "previous station," and AMAZON.PreviousIntent - pops the short
+    session-scoped station_history stack _play_response() maintains and plays whatever was on top.
+    Session-scoped only (no DynamoDB persistence adapter is wired up), which is the right scope
+    for this anyway - "go back" across a brand new session has nothing meaningful to mean."""
+    def can_handle(self, handler_input):
+        return (is_intent_name("GoBackIntent")(handler_input) or
+                is_intent_name("AMAZON.PreviousIntent")(handler_input))
+
+    def handle(self, handler_input):
+        session_attr = handler_input.attributes_manager.session_attributes
+        history = session_attr.get("station_history") or []
+
+        if not history:
+            speech = "I don't have a previous station to go back to. Which station would you like?"
+            return handler_input.response_builder.speak(speech).ask(speech).response
+
+        previous = history.pop()
+        session_attr["station_history"] = history
+        handler_input.attributes_manager.session_attributes = session_attr
+
+        speech = f"Going back to {previous['name']}."
+        return _play_response(handler_input, previous, speech)
 
 class YesIntentHandler(AbstractRequestHandler):
     """Only meaningful right after LaunchRequestHandler names a specific featured station and
@@ -501,7 +725,9 @@ class HelpIntentHandler(AbstractRequestHandler):
             "I'm Tarang, and I can play thousands of live radio stations. "
             "Just say a station name, like 'play Radio Mirchi', and I'll start playing it. "
             "Not sure what to pick? Say 'discover a station' and I'll choose one for you. "
-            "You can also say pause, resume, or stop anytime. Which station would you like?"
+            "You can also say 'another station' for something different, 'go back' for the "
+            "previous one, or 'what's playing' anytime. Pause, resume, or stop work too. "
+            "Which station would you like?"
         )
         return (
             handler_input.response_builder
@@ -545,10 +771,15 @@ class AudioPlayerEventHandler(AbstractRequestHandler):
     (see akashvani-data), and this was previously invisible since the handler dropped every
     AudioPlayer.* event silently, including failures.
 
-    PlaybackFailed additionally retries once via the station's backup_url when one exists (~126
-    of ~3100 stations have one). AudioPlayer requests can arrive with no active voice session -
-    handler_input.attributes_manager.session_attributes raises in that case - so retry state is
-    tracked in the stream token itself (a "::backup" suffix) rather than session attributes.
+    PlaybackFailed now makes up to two extra attempts, strictly ordered so a persistently broken
+    stream can never loop more than these two: (1) a same-URL retry when the reported Error.type
+    looks transient/network-side (see _TRANSIENT_ERROR_TYPES) - a genuine flaky-network blip
+    shouldn't burn the one backup_url attempt for nothing - then (2) the station's backup_url when
+    one exists (~126 of ~3100 stations have one). A non-transient error type (e.g.
+    MEDIA_ERROR_INVALID_REQUEST, a real rejection retrying can't fix) skips straight to (2).
+    AudioPlayer requests can arrive with no active voice session - handler_input.attributes_manager
+    .session_attributes raises in that case - so retry state is tracked in the stream token itself
+    (a "::retry" then "::backup" suffix) rather than session attributes.
 
     Once there's no backup left to try, the response speaks a "can't play this right now" message
     and reprompts instead of returning empty - see the handle() method's own comment for why."""
@@ -566,13 +797,25 @@ class AudioPlayerEventHandler(AbstractRequestHandler):
         request = handler_input.request_envelope.request
         if request.object_type == "AudioPlayer.PlaybackFailed":
             token = getattr(getattr(request, "current_playback_state", None), "token", None) or ""
-            logger.error(f"AudioPlayer.PlaybackFailed for token={token!r}: {getattr(request, 'error', None)}")
+            error = getattr(request, "error", None)
+            logger.error(f"AudioPlayer.PlaybackFailed for token={token!r}: {error}")
 
             is_backup_attempt = token.endswith(_BACKUP_TOKEN_SUFFIX)
-            if not is_backup_attempt:
-                backup_url = find_backup_url(fetch_stations(), token)
-                if backup_url:
-                    logger.info(f"Retrying {token!r} via its backup_url after PlaybackFailed")
+            is_retry_attempt = token.endswith(_RETRY_TOKEN_SUFFIX)
+            station_name = token
+            if is_backup_attempt:
+                station_name = token[:-len(_BACKUP_TOKEN_SUFFIX)]
+            elif is_retry_attempt:
+                station_name = token[:-len(_RETRY_TOKEN_SUFFIX)]
+
+            # error.object_type - same "type" JSON field / object_type Python attribute gotcha as
+            # request.object_type above (Error's attribute_map maps object_type -> "type" too).
+            error_type = getattr(error, "object_type", None)
+
+            if not is_backup_attempt and not is_retry_attempt and error_type in _TRANSIENT_ERROR_TYPES:
+                stream_url = find_stream_url(fetch_stations(), station_name)
+                if stream_url:
+                    logger.info(f"Retrying {station_name!r} on the same URL after transient-looking PlaybackFailed ({error_type})")
                     return (
                         handler_input.response_builder
                             .add_directive(
@@ -580,7 +823,28 @@ class AudioPlayerEventHandler(AbstractRequestHandler):
                                     play_behavior=PlayBehavior.REPLACE_ALL,
                                     audio_item={
                                         "stream": {
-                                            "token": token + _BACKUP_TOKEN_SUFFIX,
+                                            "token": station_name + _RETRY_TOKEN_SUFFIX,
+                                            "url": stream_url,
+                                            "offset_in_milliseconds": 0
+                                        }
+                                    }
+                                )
+                            )
+                            .response
+                    )
+
+            if not is_backup_attempt:
+                backup_url = find_backup_url(fetch_stations(), station_name)
+                if backup_url:
+                    logger.info(f"Retrying {station_name!r} via its backup_url after PlaybackFailed")
+                    return (
+                        handler_input.response_builder
+                            .add_directive(
+                                PlayDirective(
+                                    play_behavior=PlayBehavior.REPLACE_ALL,
+                                    audio_item={
+                                        "stream": {
+                                            "token": station_name + _BACKUP_TOKEN_SUFFIX,
                                             "url": backup_url,
                                             "offset_in_milliseconds": 0
                                         }
@@ -590,15 +854,14 @@ class AudioPlayerEventHandler(AbstractRequestHandler):
                             .response
                     )
 
-            # Genuinely out of options for this station - no backup_url exists, or the backup
-            # itself just failed too. Previously this fell straight through to the plain empty
-            # response below, which Alexa has nothing to say for: dead air, with no way to recover
-            # short of the user starting a whole new request from scratch. This is the general
-            # safety net for any station that fails unpredictably, not just ones already known and
-            # hand-excluded (see ALEXA_INCOMPATIBLE_STATIONS, which skips the failed attempt
-            # entirely for stations already confirmed broken - this is what catches everything
-            # else).
-            station_name = token[:-len(_BACKUP_TOKEN_SUFFIX)] if is_backup_attempt else token
+            # Genuinely out of options for this station - no transient retry applied (or it also
+            # failed), and no backup_url exists (or the backup itself just failed too). Previously
+            # this fell straight through to the plain empty response below, which Alexa has
+            # nothing to say for: dead air, with no way to recover short of the user starting a
+            # whole new request from scratch. This is the general safety net for any station that
+            # fails unpredictably, not just ones already known and hand-excluded (see
+            # ALEXA_INCOMPATIBLE_STATIONS, which skips the failed attempt entirely for stations
+            # already confirmed broken - this is what catches everything else).
             if station_name:
                 speech = (
                     f"Sorry, I can't play {station_name} right now. Would you like to try a "
@@ -623,6 +886,10 @@ sb.add_request_handler(LaunchRequestHandler())
 sb.add_request_handler(PlayStationIntentHandler())
 sb.add_request_handler(DiscoverStationIntentHandler())
 sb.add_request_handler(PlayLanguageIntentHandler())
+sb.add_request_handler(SelectOptionIntentHandler())
+sb.add_request_handler(WhatIsPlayingIntentHandler())
+sb.add_request_handler(AnotherStationIntentHandler())
+sb.add_request_handler(GoBackIntentHandler())
 sb.add_request_handler(YesIntentHandler())
 sb.add_request_handler(NoIntentHandler())
 sb.add_request_handler(PauseIntentHandler())

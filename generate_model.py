@@ -2,7 +2,7 @@ import json
 import os
 import urllib.request
 
-STATIONS_JSON_URL = "https://raw.githubusercontent.com/animeshahilya/akashvani-data/main/stations.json"
+STATIONS_JSON_URL = "https://tarang-origin.animeshh-pr.workers.dev/data/stations.json"
 
 def generate_model():
     print(f"Fetching stations from {STATIONS_JSON_URL}")
@@ -142,6 +142,90 @@ def generate_model():
                             "{language} music",
                             "{language} station"
                         ]
+                    },
+                    {
+                        # Resolves "the first one" / "number two" against whatever short
+                        # disambiguation list PlayStationIntentHandler just spoke (see
+                        # session_attr["pending_options"] in lambda_function.py) - saying one of
+                        # those station names back verbatim is a hard ask for many regional-
+                        # language catalog names an ASR mangles just as easily the second time.
+                        # Two slots since the two phrasings need different built-in types:
+                        # AMAZON.Ordinal for "the first one," AMAZON.NUMBER for "number two."
+                        "name": "SelectOptionIntent",
+                        "slots": [
+                            {
+                                "name": "ordinal",
+                                "type": "AMAZON.Ordinal"
+                            },
+                            {
+                                "name": "number",
+                                "type": "AMAZON.NUMBER"
+                            }
+                        ],
+                        "samples": [
+                            "the {ordinal} one",
+                            "{ordinal} one",
+                            "the {ordinal}",
+                            "select the {ordinal} one",
+                            "select {ordinal}",
+                            "number {number}",
+                            "option {number}",
+                            "the {number}"
+                        ]
+                    },
+                    {
+                        # Purely informational - see WhatIsPlayingIntentHandler, which answers
+                        # from session state without touching playback at all.
+                        "name": "WhatIsPlayingIntent",
+                        "samples": [
+                            "what's playing",
+                            "what is playing",
+                            "what station is this",
+                            "what am i listening to",
+                            "what station is playing",
+                            "what's this station",
+                            "which station is this",
+                            "what am i listening to right now"
+                        ]
+                    },
+                    {
+                        # "give me a different station than the one playing now" - see
+                        # AnotherStationIntentHandler, which also handles AMAZON.NextIntent (that
+                        # built-in's own track-list semantics don't really apply to live radio, so
+                        # this skill repurposes it the same way).
+                        "name": "AnotherStationIntent",
+                        "samples": [
+                            "another station",
+                            "a different station",
+                            "play another station",
+                            "play something else",
+                            "something else",
+                            "try another one",
+                            "switch stations",
+                            "next station",
+                            "give me another one"
+                        ]
+                    },
+                    {
+                        # Pops lambda_function.py's session-scoped station_history stack - see
+                        # GoBackIntentHandler, which also handles AMAZON.PreviousIntent.
+                        "name": "GoBackIntent",
+                        "samples": [
+                            "go back",
+                            "previous station",
+                            "go back to the last station",
+                            "play the previous station",
+                            "go to the last one",
+                            "back to the last station"
+                        ]
+                    },
+                    {
+                        "name": "AMAZON.NextIntent",
+                        "samples": []
+                    },
+                    {
+                        "name": "AMAZON.PreviousIntent",
+                        "samples": []
                     },
                     {
                         "name": "AMAZON.YesIntent",
