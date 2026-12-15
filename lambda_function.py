@@ -206,7 +206,9 @@ def about(station, said=""):
     "" if that holds nothing worth saying. What [said], the line before it, already has is left out."""
     said = said.lower()
     languages = [t.strip() for t in re.split(r"[,/]", station.get("language") or "")]
-    languages = [t for t in languages if t in _SPOKEN_LANGUAGES and t.lower() not in said][:2]
+    languages = [t for t in languages if t in _SPOKEN_LANGUAGES]
+    # All or none: after "Some Hindi radio", "a Haryanvi and Punjabi station" sounds like the wrong one.
+    languages = [] if any(t.lower() in said for t in languages) else languages[:2]
     kind = _SPOKEN_KINDS.get(station.get("tags") or "", "")
     if kind.lower() in said:
         kind = ""

@@ -765,6 +765,11 @@ def test_about_uses_only_facts_fit_to_be_spoken():
     assert about(_full(language="Urdu", state="Punjab", country="Pakistan")) == "It's an Urdu station."
 
 
+def test_about_names_no_other_languages_once_one_was_said():
+    station = _full(language="Haryanvi/Punjabi/Hindi", state="Haryana")
+    assert lambda_function.about(station, "Some Hindi radio! Here's Alpha.") == "It's a station from Haryana."
+
+
 def test_about_does_not_repeat_what_was_just_said():
     station = _full(language="Hindi", tags="Devotional", state="Delhi")
     assert lambda_function.about(station, "Here's Hindi Devotional Delhi.") == ""
