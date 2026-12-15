@@ -6,6 +6,7 @@ import re
 import time
 import unicodedata
 import urllib.request
+from datetime import timedelta
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 from ask_sdk_core.skill_builder import SkillBuilder
@@ -182,6 +183,42 @@ def say(station):
     if is_foreign(station) and station["country"].lower() not in name.lower():
         name = f"{name} from {station['country']}"
     return escape(name)
+
+# What about() may say aloud. Everything else in these fields ("NATIONAL", "Pew", "General", a
+# Canadian province) is left out rather than read to the listener.
+_SPOKEN_LANGUAGES = frozenset("""Assamese Balochi Bengali Bhojpuri Chhattisgarhi Dogri English Garhwali Gujarati
+    Haryanvi Hindi Kannada Kashmiri Khasi Kokborok Konkani Kumaoni Ladakhi Maithili Malayalam Manipuri Marathi Mizo
+    Nagamese Nagpuri Nepali Odia Pashto Punjabi Rajasthani Sanskrit Santali Sindhi Tamil Telugu Tulu Urdu""".split())
+_SPOKEN_STATES = frozenset([
+    "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar", "Chandigarh", "Chhattisgarh", "Delhi", "Goa", "Gujarat",
+    "Haryana", "Himachal Pradesh", "Jammu and Kashmir", "Jharkhand", "Karnataka", "Kerala", "Ladakh", "Lakshadweep",
+    "Madhya Pradesh", "Maharashtra", "Manipur", "Meghalaya", "Mizoram", "Nagaland", "Odisha", "Puducherry", "Punjab",
+    "Rajasthan", "Sikkim", "Tamil Nadu", "Telangana", "Tripura", "Uttar Pradesh", "Uttarakhand", "West Bengal",
+])
+_SPOKEN_KINDS = {
+    "Music": "music", "News/Music": "news and music", "Devotional": "devotional", "Community Radio": "community",
+    "Bollywood": "Bollywood", "News/Talk": "news and talk", "News": "news", "Kids": "children's",
+    "Classical": "classical", "Sports": "sports", "Talk": "talk",
+}
+
+def about(station, said=""):
+    """A sentence on [station] from the catalog - "It's a Hindi music station from Rajasthan." - or
+    "" if that holds nothing worth saying. What [said], the line before it, already has is left out."""
+    said = said.lower()
+    languages = [t.strip() for t in re.split(r"[,/]", station.get("language") or "")]
+    languages = [t for t in languages if t in _SPOKEN_LANGUAGES and t.lower() not in said][:2]
+    kind = _SPOKEN_KINDS.get(station.get("tags") or "", "")
+    if kind.lower() in said:
+        kind = ""
+    state = unicodedata.normalize("NFKD", station.get("state") or "")
+    state = "".join(c for c in state if not unicodedata.combining(c))
+    if station.get("country") != "India" or state not in _SPOKEN_STATES or state.lower() in said:
+        state = ""
+    if not (languages or kind or state):
+        return ""
+    words = " ".join(w for w in (" and ".join(languages), kind, "station") if w)
+    article = "an" if words[0] in "AEIOU" else "a"
+    return f"It's {article} {words}{' from ' + state if state else ''}."
 
 # Covers the small range find_station() ever hands back (max_options=3, so nobody legitimately
 # needs to say "the ninth one") - a short hand-picked map rather than trying to derive ordinals
@@ -378,9 +415,20 @@ def _history_with_current(handler_input, station):
     current = state.get("i")
     return history + [current] if current and current != station_id(station) else history
 
-def _play_response(handler_input, station, speech, card_title="Now Playing", language=None, history=None):
+# Added to one in three introductions: often enough to learn from, not enough to nag.
+TIPS = [
+    "If it's not quite your thing, just say next.",
+    "Say next to wander around, and previous to come back.",
+    "Forget the name? Just ask Tarang what's playing.",
+    "And if you need a break, say pause.",
+]
+
+def _play_response(handler_input, station, speech, card_title="Now Playing", language=None, history=None, introduce=True):
     """Every spoken playback path funnels through here. [language] is set only when the station was
-    chosen by language, so "another station" stays in it; [history] only by "go back" and "resume"."""
+    chosen by language, so "another station" stays in it; [history] only by "go back" and "resume",
+    which also leave out the introduction: the listener has heard it."""
+    if introduce:
+        speech = " ".join(filter(None, [speech, about(station, speech), random.choice(TIPS) if random.random() < 1 / 3 else ""]))
     # Once anything starts playing, a list offered earlier must never be answered out of context.
     handler_input.attributes_manager.session_attributes["pending_options"] = None
     if history is None:
@@ -421,11 +469,21 @@ def _paused_station(handler_input):
     return station if station and is_playable(station) else None
 
 # What a pending option needs to be played on the next turn without looking it up again.
-_OPTION_FIELDS = ("name", "country", "stationuuid", "stream_url", "backup_url", "backup_urls")
+_OPTION_FIELDS = ("name", "country", "language", "state", "tags", "stationuuid", "stream_url", "backup_url", "backup_urls")
 
 def _list_options(options):
     names = [say(o) for o in options]
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + f", or {names[-1]}"
+
+def _hello(handler_input):
+    """"Good evening" and so on, where the hour is known: a request carries only UTC, and en-IN is
+    the one locale with a single time zone."""
+    request = handler_input.request_envelope.request
+    if getattr(request, "locale", None) != "en-IN" or not getattr(request, "timestamp", None):
+        return "Hello there"
+    hour = (request.timestamp + timedelta(hours=5, minutes=30)).hour
+    return ("Good morning" if 5 <= hour < 12 else "Good afternoon" if 12 <= hour < 17
+            else "Good evening" if 17 <= hour < 22 else "Hello there")
 
 class LaunchRequestHandler(AbstractRequestHandler):
     # A handful of well-known stations (not a random pull from the full ~4300-
@@ -439,9 +497,14 @@ class LaunchRequestHandler(AbstractRequestHandler):
     # Varied so a skill someone opens daily doesn't greet them with the exact same line every
     # time - a standard Alexa VUI convention for anything a user hits repeatedly.
     GREETING_TEMPLATES = [
-        "Welcome to Tarang! Want to hear {name}, or tell me another station?",
-        "Hey there! How about {name} to start, or name your own station?",
-        "Tarang here! I can queue up {name} for you, or you can name any station you like.",
+        "{hello}, and welcome to Tarang! I've got thousands of live radio stations ready for you. Shall we start with {name}, or is there something else you'd like?",
+        "{hello}! It's Tarang, and I'm so glad you're here. How about some {name}? Or just name any station you like.",
+        "{hello}! Tarang here, all tuned up and ready to go. Would you like {name}, or do you have another station in mind?",
+    ]
+    WELCOME_BACK_TEMPLATES = [
+        "{hello}, and welcome back to Tarang! Last time you were listening to {name}. Shall I put it on again, or do you fancy something different?",
+        "{hello}! Lovely to have you back. Want to pick up where we left off, with {name}? Or tell me what you're in the mood for.",
+        "{hello}! Tarang here, so happy you're back. Shall we go back to {name}, or try something new today?",
     ]
 
     def can_handle(self, handler_input):
@@ -449,13 +512,18 @@ class LaunchRequestHandler(AbstractRequestHandler):
 
     def handle(self, handler_input):
         featured_name = random.choice(self.FEATURED_STATIONS)
-
         session_attr = handler_input.attributes_manager.session_attributes
-        session_attr["suggested_station_name"] = featured_name
-        handler_input.attributes_manager.session_attributes = session_attr
+        templates, offered = self.GREETING_TEMPLATES, featured_name
+        last = _paused_station(handler_input) if playing_state(handler_input) else None
+        if last:
+            # By its own details, not its name: "yes" must play this very station.
+            session_attr["pending_options"] = [{field: last[field] for field in _OPTION_FIELDS if last.get(field)}]
+            templates, featured_name, offered = self.WELCOME_BACK_TEMPLATES, last["name"], say(last)
+        else:
+            session_attr["suggested_station_name"] = featured_name
 
-        speech_text = random.choice(self.GREETING_TEMPLATES).format(name=featured_name)
-        reprompt = f"Say yes for {featured_name}, name another station, or say discover a station."
+        speech_text = random.choice(templates).format(hello=_hello(handler_input), name=offered)
+        reprompt = f"Take your time! Say yes for {offered}, name another station, or say surprise me and I'll pick one."
         return (
             handler_input.response_builder
                 .speak(speech_text)
@@ -468,10 +536,14 @@ class LaunchRequestHandler(AbstractRequestHandler):
         )
 
 class PlayStationIntentHandler(AbstractRequestHandler):
-    # Kept short (unlike the greeting/farewell variety) since this line is spoken right before
-    # audio starts and needs to get out of the way quickly - but even three options stop it from
-    # sounding like a fixed script on every single request.
-    PLAYING_PHRASES = ["Playing {name}.", "Here's {name}.", "Tuning in to {name} now."]
+    # One short sentence each: _play_response() adds the introduction, and the radio is waiting.
+    PLAYING_PHRASES = [
+        "Lovely choice! Here's {name}.",
+        "You've got it! Tuning in to {name}.",
+        "Coming right up, {name}.",
+        "Ooh, good pick! Let's listen to {name}.",
+        "Sure thing! Here comes {name}.",
+    ]
 
     def can_handle(self, handler_input):
         return is_intent_name("PlayStationIntent")(handler_input)
@@ -481,7 +553,7 @@ class PlayStationIntentHandler(AbstractRequestHandler):
         heard = spoken_values(slots.get("station_name"))
 
         if not heard:
-            speech = "Sure! Which station would you like me to play?"
+            speech = "I'd love to! Which station shall I play for you?"
             return handler_input.response_builder.speak(speech).ask(speech).response
 
         stations = fetch_stations()
@@ -494,12 +566,12 @@ class PlayStationIntentHandler(AbstractRequestHandler):
             unplayable_name = find_unplayable_match(stations, heard[0], whole_name=bool(options))
             if unplayable_name:
                 speech = (
-                    f"{escape(unplayable_name)} isn't available through Alexa right now - its "
-                    "streaming provider doesn't work with Echo devices, though it may still play "
-                    "in the Tarang app. Which other station would you like?"
+                    f"Oh, I'm sorry, I know {escape(unplayable_name)}, but its stream doesn't work on "
+                    "Echo devices. It may still play in the Tarang app, though. "
+                    "What else can I put on for you?"
                 )
                 return handler_input.response_builder.speak(speech).ask(
-                    "Which other station would you like?"
+                    "Which other station would you like? Or say surprise me, and I'll pick one."
                 ).response
 
             if options:
@@ -512,13 +584,13 @@ class PlayStationIntentHandler(AbstractRequestHandler):
                 ]
 
                 if len(options) == 1:
-                    speech = f"I couldn't find an exact match for {asked_for}, but did you mean {say(options[0])}? Say yes to play it, or name another station."
+                    speech = f"Hmm, I don't have {asked_for} exactly, but I think I've got something close. Did you mean {say(options[0])}? Say yes and I'll put it on, or try another name."
                 else:
-                    speech = f"I'm not sure which {asked_for} you want. Did you mean {_list_options(options)}? Say the name, or something like 'the first one,' to play it."
+                    speech = f"Ah, I know a few stations like {asked_for}! There's {_list_options(options)}. Which one sounds right? You can say the name, or just the first one."
                 return handler_input.response_builder.speak(speech).ask(speech).response
 
-            speech = f"Hmm, I couldn't find a station called {asked_for}. Want to try another name, or say discover a station?"
-            return handler_input.response_builder.speak(speech).ask("Which station would you like to try, or say discover a station?").response
+            speech = f"Hmm, I looked everywhere, but I couldn't find a station called {asked_for}. Shall we try another name? Or say surprise me, and I'll find you something nice."
+            return handler_input.response_builder.speak(speech).ask("Which station shall we try? You can also say surprise me.").response
 
         speech = random.choice(self.PLAYING_PHRASES).format(name=say(matched_station))
         return _play_response(handler_input, matched_station, speech)
@@ -529,9 +601,10 @@ class DiscoverStationIntentHandler(AbstractRequestHandler):
     try, instead of the skill's only path forward being "you must already know an exact station
     name.\""""
     DISCOVER_PHRASES = [
-        "Discovered {name} for you.",
-        "Here's something new: {name}.",
-        "Let's give {name} a listen.",
+        "Ooh, I love surprises! Let's try {name}.",
+        "Let me see what I can find. How about this one: {name}.",
+        "Feeling adventurous? Great! Here's {name}.",
+        "Let's explore together! This is {name}.",
     ]
 
     def can_handle(self, handler_input):
@@ -540,7 +613,7 @@ class DiscoverStationIntentHandler(AbstractRequestHandler):
     def handle(self, handler_input):
         station = pick_random_station(fetch_stations())
         if not station:
-            speech = "Sorry, I couldn't find any stations to play right now. Please try again shortly."
+            speech = "Oh dear, I can't reach my list of stations just now. Give me a minute, and then please try me again."
             return handler_input.response_builder.speak(speech).response
 
         speech = random.choice(self.DISCOVER_PHRASES).format(name=say(station))
@@ -552,9 +625,9 @@ class PlayLanguageIntentHandler(AbstractRequestHandler):
     already knowing a station name in that language. RADIO_LANGUAGE's values in the interaction
     model are the catalog's own most common single-language tokens (see generate_model.py)."""
     PLAYING_PHRASES = [
-        "Here's a {language} station: {name}.",
-        "Playing {name}.",
-        "Tuning in to {name}, a {language} station.",
+        "Some {language} radio, coming right up! Here's {name}.",
+        "{language}, lovely! Let's tune in to {name}.",
+        "I've got just the thing for {language}. This is {name}.",
     ]
 
     def can_handle(self, handler_input):
@@ -565,18 +638,18 @@ class PlayLanguageIntentHandler(AbstractRequestHandler):
         language_slot = slots.get("language")
 
         if not language_slot or not language_slot.value:
-            speech = "Sure! Which language would you like?"
+            speech = "Happy to! Which language are you in the mood for? Hindi, Tamil, Bengali, or something else?"
             return handler_input.response_builder.speak(speech).ask(speech).response
 
         language = escape(language_slot.value)
         matches = find_stations_by_language(fetch_stations(), language_slot.value)
         if not matches:
             speech = (
-                f"Sorry, I couldn't find any {language} stations right now. "
-                "Which station would you like, or say discover a station?"
+                f"Oh, I'm sorry, I don't have any {language} stations right now. "
+                "Shall we try another language? Or say surprise me, and I'll pick something for you."
             )
             return handler_input.response_builder.speak(speech).ask(
-                "Which station would you like, or say discover a station?"
+                "Which station would you like? You can also say surprise me."
             ).response
 
         station = random.choice(matches)
@@ -596,18 +669,18 @@ class SelectOptionIntentHandler(AbstractRequestHandler):
         pending_options = session_attr.get("pending_options")
 
         if not pending_options:
-            speech = "Sorry, I don't have a list of options to choose from right now. Which station would you like?"
+            speech = "I haven't given you a list to pick from yet, sorry! Which station would you like to hear?"
             return handler_input.response_builder.speak(speech).ask(speech).response
 
         slots = handler_input.request_envelope.request.intent.slots
         index = resolve_selection_index(slots.get("ordinal"), slots.get("number"))
 
         if index is None or index < 0 or index >= len(pending_options):
-            speech = f"Sorry, I didn't catch which one. Did you mean {_list_options(pending_options)}? Say the name, or something like 'the first one.'"
+            speech = f"Sorry, I missed which one you'd like. I've got {_list_options(pending_options)}. Just say the name, or the first one."
             return handler_input.response_builder.speak(speech).ask(speech).response
 
         chosen = pending_options[index]
-        speech = f"Playing {say(chosen)}."
+        speech = f"Great, that one it is! Here's {say(chosen)}."
         return _play_response(handler_input, chosen, speech)
 
 class WhatIsPlayingIntentHandler(AbstractRequestHandler):
@@ -620,14 +693,16 @@ class WhatIsPlayingIntentHandler(AbstractRequestHandler):
     def handle(self, handler_input):
         station_name = playing_state(handler_input).get("n")
         if not station_name:
-            speech = "I'm not playing anything right now. Which station would you like?"
+            speech = "It's nice and quiet here, I'm not playing anything right now. Shall we change that? Which station would you like?"
             return handler_input.response_builder.speak(speech).ask(speech).response
 
         activity = handler_input.request_envelope.context.audio_player.player_activity
         if getattr(activity, "value", activity) in ("PLAYING", "BUFFER_UNDERRUN"):
             speech = f"You're listening to {escape(station_name)}."
+            station = _paused_station(handler_input)
+            speech = " ".join(filter(None, [speech, about(station, speech) if station else "", "Enjoy!"]))
             return handler_input.response_builder.speak(speech).response
-        speech = f"Nothing is playing now. The last station was {escape(station_name)}. Say resume to hear it again."
+        speech = f"Nothing's playing just now, but your last station was {escape(station_name)}. Want it back? Just say resume."
         return handler_input.response_builder.speak(speech).ask("Say resume, or name another station.").response
 
 class AnotherStationIntentHandler(AbstractRequestHandler):
@@ -636,7 +711,12 @@ class AnotherStationIntentHandler(AbstractRequestHandler):
     different station" is the closest sensible meaning here.
 
     It stays with Indian stations in the language being listened to - see pick_next_station()."""
-    PLAYING_PHRASES = ["How about {name}?", "Here's {name}.", "Switching to {name}."]
+    PLAYING_PHRASES = [
+        "No problem, let's move on! How about {name}?",
+        "Let's see what else is on. Here's {name}.",
+        "Okay, next stop, {name}!",
+        "Sure, let's try this one. It's called {name}.",
+    ]
 
     def can_handle(self, handler_input):
         return (is_intent_name("AnotherStationIntent")(handler_input) or
@@ -645,7 +725,7 @@ class AnotherStationIntentHandler(AbstractRequestHandler):
     def handle(self, handler_input):
         station, language = _another_station(handler_input)
         if not station:
-            speech = "Sorry, I couldn't find another station to play right now."
+            speech = "Oh dear, I couldn't find another station just now. Please try me again in a minute."
             return handler_input.response_builder.speak(speech).response
 
         speech = random.choice(self.PLAYING_PHRASES).format(name=say(station))
@@ -661,11 +741,11 @@ class GoBackIntentHandler(AbstractRequestHandler):
     def handle(self, handler_input):
         previous, history = _previous_station(handler_input)
         if not previous:
-            speech = "I don't have a previous station to go back to. Which station would you like?"
+            speech = "We've only just started, so there's no earlier station to go back to. What would you like to hear?"
             return handler_input.response_builder.speak(speech).ask(speech).response
 
-        speech = f"Going back to {say(previous)}."
-        return _play_response(handler_input, previous, speech, history=history)
+        speech = f"Of course! Going back to {say(previous)}."
+        return _play_response(handler_input, previous, speech, history=history, introduce=False)
 
 class YesIntentHandler(AbstractRequestHandler):
     """Answers "did you mean X?" (pending_options), or else LaunchRequestHandler's "want to hear
@@ -678,24 +758,24 @@ class YesIntentHandler(AbstractRequestHandler):
         session_attr = handler_input.attributes_manager.session_attributes
         pending_options = session_attr.get("pending_options")
         if pending_options and len(pending_options) == 1:
-            return _play_response(handler_input, pending_options[0], f"Playing {say(pending_options[0])}.")
+            return _play_response(handler_input, pending_options[0], f"Wonderful! Here's {say(pending_options[0])}.")
         if pending_options:
-            speech = f"Which one: {_list_options(pending_options)}? You can say something like 'the first one.'"
+            speech = f"Happy to! Which one would you like: {_list_options(pending_options)}? You can just say the first one."
             return handler_input.response_builder.speak(speech).ask(speech).response
 
         suggested_name = session_attr.get("suggested_station_name")
 
         if not suggested_name:
-            speech = "Sorry, I'm not sure what you're saying yes to. Which station would you like?"
+            speech = "I like the enthusiasm! Which station shall I play for you?"
             return handler_input.response_builder.speak(speech).ask(speech).response
 
         matched_station, options = find_station(fetch_stations(), suggested_name)
         matched_station = matched_station or next(iter(options), None)
         if not matched_station:
-            speech = f"Sorry, {suggested_name} isn't available right now. Which station would you like instead?"
+            speech = f"Oh, I'm sorry, {suggested_name} isn't available just now. What would you like instead?"
             return handler_input.response_builder.speak(speech).ask(speech).response
 
-        speech = f"Great choice! Playing {say(matched_station)}."
+        speech = f"Great choice! Here's {say(matched_station)}."
         return _play_response(handler_input, matched_station, speech)
 
 class NoIntentHandler(AbstractRequestHandler):
@@ -704,7 +784,7 @@ class NoIntentHandler(AbstractRequestHandler):
 
     def handle(self, handler_input):
         handler_input.attributes_manager.session_attributes["pending_options"] = None
-        speech = "No problem! Which station would you like, or say discover a station and I'll pick one for you."
+        speech = "No problem at all! What are you in the mood for? Name a station or a language, or say surprise me and I'll pick one for you."
         return handler_input.response_builder.speak(speech).ask(speech).response
 
 class PauseIntentHandler(AbstractRequestHandler):
@@ -712,7 +792,8 @@ class PauseIntentHandler(AbstractRequestHandler):
         return is_intent_name("AMAZON.PauseIntent")(handler_input)
 
     def handle(self, handler_input):
-        return handler_input.response_builder.add_directive(StopDirective()).response
+        speech = "Okay, taking a little break. Say resume whenever you're ready."
+        return handler_input.response_builder.speak(speech).add_directive(StopDirective()).response
 
 class ResumeIntentHandler(AbstractRequestHandler):
     def can_handle(self, handler_input):
@@ -721,12 +802,12 @@ class ResumeIntentHandler(AbstractRequestHandler):
     def handle(self, handler_input):
         station = _paused_station(handler_input)
         if not station:
-            speech = "I don't have anything paused to resume. Which station would you like?"
+            speech = "There's nothing on pause just now. Shall we start something new? Which station would you like?"
             return handler_input.response_builder.speak(speech).ask(speech).response
 
         state = playing_state(handler_input)
-        return _play_response(handler_input, station, f"Welcome back! Resuming {say(station)}.",
-                              language=state.get("l"), history=state.get("h", []))
+        return _play_response(handler_input, station, f"Welcome back! Let's carry on with {say(station)}.",
+                              language=state.get("l"), history=state.get("h", []), introduce=False)
 
 class HelpIntentHandler(AbstractRequestHandler):
     def can_handle(self, handler_input):
@@ -734,22 +815,27 @@ class HelpIntentHandler(AbstractRequestHandler):
 
     def handle(self, handler_input):
         speech = (
-            "I'm Tarang, and I can play thousands of live radio stations. "
-            "Just say a station name, like 'play Vividh Bharati', and I'll start playing it. "
-            "Not sure what to pick? Say 'discover a station' and I'll choose one for you. "
-            "You can also say 'another station' for something different, 'go back' for the "
-            "previous one, or 'what's playing' anytime. Pause, resume, or stop work too. "
-            "Which station would you like?"
+            "I'm happy to help! I'm Tarang, your radio companion, with thousands of live stations. "
+            "Just name one, like, play Vividh Bharati. Or pick a language, like, play Tamil radio. "
+            "Can't decide? Say surprise me, and I'll choose for you. "
+            "While you're listening, say next to try another station, previous to go back, "
+            "or ask me what's playing. "
+            "So, what shall we listen to?"
         )
         return (
             handler_input.response_builder
                 .speak(speech)
-                .ask("Which station would you like to listen to?")
+                .ask("Name any station or language, or say surprise me.")
                 .response
         )
 
 class CancelOrStopIntentHandler(AbstractRequestHandler):
-    FAREWELLS = ["Goodbye! Thanks for tuning in.", "See you next time!", "Catch you later!"]
+    FAREWELLS = [
+        "Goodbye! It was lovely listening with you.",
+        "Thanks for tuning in. Come back soon, I'll keep the radio warm!",
+        "Bye for now! Have a wonderful day.",
+        "See you next time! Take care.",
+    ]
 
     def can_handle(self, handler_input):
         return (is_intent_name("AMAZON.CancelIntent")(handler_input) or
@@ -767,7 +853,7 @@ class FallbackIntentHandler(AbstractRequestHandler):
         return is_intent_name("AMAZON.FallbackIntent")(handler_input)
 
     def handle(self, handler_input):
-        speech = "Sorry, I didn't catch that. Which station would you like to hear?"
+        speech = "Oops, I didn't quite get that. You can name a station, ask for a language like Hindi radio, or say surprise me. What would you like?"
         return handler_input.response_builder.speak(speech).ask(speech).response
 
 class SessionEndedRequestHandler(AbstractRequestHandler):
@@ -858,7 +944,7 @@ class CatchAllExceptionHandler(AbstractExceptionHandler):
     def handle(self, handler_input, exception):
         logger.error(exception, exc_info=True)
         if handler_input.request_envelope.request.object_type in ("LaunchRequest", "IntentRequest"):
-            handler_input.response_builder.speak("Oops, something went wrong on my end. Please try again in a moment.")
+            handler_input.response_builder.speak("Oh no, something went wrong on my side, sorry about that! Please try me again in a moment.")
         return handler_input.response_builder.response
 
 sb = SkillBuilder()

@@ -748,3 +748,63 @@ def test_play_directive_is_sent_in_alexas_field_names():
     sent = DefaultSerializer().serialize(lambda_function._play_directive(A))
     assert sent["playBehavior"] == "REPLACE_ALL"
     assert set(sent["audioItem"]["stream"]) >= {"token", "url", "offsetInMilliseconds"}
+
+
+# --- what it says ---
+
+def _full(**extra):
+    return dict({"name": "Alpha", "stationuuid": "a", "country": "India", "stream_url": "https://example.com/a"}, **extra)
+
+
+def test_about_uses_only_facts_fit_to_be_spoken():
+    about = lambda_function.about
+    assert about(_full(language="Hindi", tags="Music", state="Rajasthan")) == "It's a Hindi music station from Rajasthan."
+    assert about(_full(language="English/Tamil/Hindi", state="Tamil N\u0101du")) == "It's an English and Tamil station from Tamil Nadu."
+    assert about(_full(language="Urdu")) == "It's an Urdu station."
+    assert about(_full(language="Pewhits", tags="General", state="NATIONAL")) == ""
+    assert about(_full(language="Urdu", state="Punjab", country="Pakistan")) == "It's an Urdu station."
+
+
+def test_about_does_not_repeat_what_was_just_said():
+    station = _full(language="Hindi", tags="Devotional", state="Delhi")
+    assert lambda_function.about(station, "Here's Hindi Devotional Delhi.") == ""
+    assert lambda_function.about(station, "Some Hindi radio! Here's Alpha.") == "It's a devotional station from Delhi."
+
+
+def _launch(token=None, locale="en-IN", hour_utc=13):
+    from datetime import datetime, timezone
+    from ask_sdk_model import LaunchRequest
+    handler_input = _build_intent_handler_input("X", token=token)
+    handler_input.request_envelope.request = LaunchRequest(locale=locale, timestamp=datetime(2026, 12, 15, hour_utc, tzinfo=timezone.utc))
+    return handler_input, lambda_function.LaunchRequestHandler().handle(handler_input)
+
+
+def test_greeting_follows_the_time_in_india():
+    for hour, hello in ((2, "Good morning"), (8, "Good afternoon"), (13, "Good evening"), (20, "Hello there")):
+        assert hello in _launch(hour_utc=hour)[1].output_speech.ssml
+    assert "Hello there" in _launch(locale="en-US")[1].output_speech.ssml
+
+
+def test_a_returning_listener_is_offered_the_last_station_and_yes_plays_it(monkeypatch):
+    monkeypatch.setattr(lambda_function, "fetch_stations", lambda: ABC)
+    handler_input, response = _launch(token=make_token(B))
+    assert B["name"] in response.output_speech.ssml and B["name"] in response.reprompt.output_speech.ssml
+    yes = _build_intent_handler_input("AMAZON.YesIntent", session_attributes=handler_input.attributes_manager.session_attributes,
+                                      stations=ABC, monkeypatch=monkeypatch)
+    assert _stream(lambda_function.YesIntentHandler().handle(yes))[0] == B["stream_url"]
+
+
+def test_a_last_station_no_longer_listed_gets_the_usual_greeting(monkeypatch):
+    monkeypatch.setattr(lambda_function, "fetch_stations", lambda: [])
+    handler_input, response = _launch(token=make_token(B))
+    assert any(name in response.output_speech.ssml for name in lambda_function.LaunchRequestHandler.FEATURED_STATIONS)
+
+
+def test_going_back_and_resuming_do_not_introduce_the_station_again(monkeypatch):
+    station = _full(language="Hindi", state="Delhi")
+    for intent, handler, token in (
+        ("AMAZON.PreviousIntent", lambda_function.GoBackIntentHandler(), make_token(B, history=["a"])),
+        ("AMAZON.ResumeIntent", lambda_function.ResumeIntentHandler(), make_token(station)),
+    ):
+        handler_input = _build_intent_handler_input(intent, stations=[station, B], monkeypatch=monkeypatch, token=token)
+        assert "Delhi" not in handler.handle(handler_input).output_speech.ssml
