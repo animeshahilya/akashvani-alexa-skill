@@ -2,6 +2,8 @@ import json
 import os
 import urllib.request
 
+from lambda_function import spoken_name
+
 STATIONS_JSON_URL = "https://tarang-origin.animeshh-pr.workers.dev/data/stations.json"
 
 def generate_model():
@@ -13,29 +15,18 @@ def generate_model():
     with urllib.request.urlopen(req, timeout=15) as response:
         stations = json.loads(response.read().decode("utf-8"))
     
-    # Stations confirmed dead by directly probing their stream URLs (real HTTP status + content-
-    # type, not just guessing from the file extension) - see check_streams.py. Kept out of the
-    # slot type too, not just the Lambda's runtime matching, so they're never offered as a
-    # recognized station name in the first place.
-    excluded_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "excluded_stations.json")
-    with open(excluded_path, encoding="utf-8") as f:
-        excluded_names = set(json.load(f))
-
     # Extract unique station names for the custom slot type
     # Alexa rejects any slot value over 140 characters - a handful of scraped entries
     # are garbled multi-station blobs well past that, so they're dropped rather than
     # truncated (a truncated blob isn't a name anyone would actually say either).
     MAX_SLOT_VALUE_LENGTH = 140
-    station_names = set()
+    station_names = {}  # by lower-case name: Alexa treats "Radio City" and "RADIO CITY" as one value
     for s in stations:
-        name = s.get("name")
-        if name and name not in excluded_names:
-            # Basic cleanup for Alexa slot values (alphanumeric and spaces)
-            cleaned = "".join(c for c in name if c.isalnum() or c.isspace()).strip()
-            if cleaned and len(cleaned) <= MAX_SLOT_VALUE_LENGTH:
-                station_names.add(cleaned)
-    
-    slot_values = [{"name": {"value": name}} for name in sorted(list(station_names))]
+        name = spoken_name(s.get("name") or "")
+        if name and len(name) <= MAX_SLOT_VALUE_LENGTH:
+            station_names.setdefault(name.lower(), name)
+
+    slot_values = [{"name": {"value": name}} for name in sorted(station_names.values())]
 
     # The catalog's own most common single-language tokens (language fields like "Rajasthani,
     # Hindi" are comma/slash-separated - see lambda_function.py's find_stations_by_language()),
