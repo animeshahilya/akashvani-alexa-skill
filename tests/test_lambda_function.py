@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import lambda_function
 from lambda_function import (
     find_station, fetch_stations, find_unplayable_match, make_token, match_key, playable_urls, read_token, say,
-    spoken_name, _normalize_spoken_numbers, pick_random_station, find_stations_by_language, resolve_selection_index,
+    spoken_name, _normalize_spoken_numbers, pick_next_station, pick_random_station, find_stations_by_language, resolve_selection_index,
 )
 
 
@@ -631,6 +631,44 @@ def test_another_station_stays_in_the_language_while_it_can(monkeypatch):
         url, state = another(make_token(C, language="Tamil"))  # the only Tamil one is playing
         assert url != C["stream_url"] and "l" not in state
         assert another(make_token(A))[0] != A["stream_url"]
+
+
+def _radio(name, language, country="India"):
+    return {"name": name, "stationuuid": name, "language": language, "country": country,
+            "stream_url": f"https://example.com/{name}"}
+
+
+def test_next_picks_indian_stations_in_the_language_then_goes_wider():
+    playing, indian = _radio("playing", "Urdu"), _radio("indian", "Urdu/Hindi")
+    abroad, other = _radio("abroad", "Urdu", "Pakistan"), _radio("other", "Tamil")
+    foreign = _radio("foreign", "English", "Canada")
+
+    def names(stations, recent=()):
+        return {pick_next_station(stations, "Urdu", "playing", recent)["name"] for _ in range(60)}
+    everything = [playing, indian, abroad, other, foreign]
+    assert names(everything) == {"indian"}
+    assert names(everything + [_radio("unknown", "Urdu", "")]) == {"indian"}
+    assert names(everything, recent=["indian"]) == {"abroad"}
+    assert names(everything, recent=["indian", "abroad"]) == {"indian", "abroad"}
+    assert names([playing, other, foreign]) == {"other"}
+    assert names([playing, foreign]) == {"foreign"}
+    assert names([playing]) == {"playing"}
+
+
+def test_next_follows_the_playing_stations_first_language_without_drifting(monkeypatch):
+    both, hindi, english = _radio("both", "Hindi/English"), _radio("hindi", "Hindi"), _radio("english", "English")
+    for intent in ("AnotherStationIntent", "AMAZON.NextIntent"):
+        for _ in range(20):
+            handler_input = _build_intent_handler_input(intent, stations=[both, hindi, english], monkeypatch=monkeypatch, token=make_token(both))
+            url, state = _stream(lambda_function.AnotherStationIntentHandler().handle(handler_input))
+            assert url == hindi["stream_url"] and state["l"] == "Hindi"
+
+
+def test_next_from_a_station_with_no_language_is_still_indian(monkeypatch):
+    playing, indian, foreign = _radio("playing", ""), _radio("indian", "Tamil"), _radio("foreign", "", "Canada")
+    for _ in range(20):
+        handler_input = _build_intent_handler_input("AnotherStationIntent", stations=[playing, indian, foreign], monkeypatch=monkeypatch, token=make_token(playing))
+        assert _stream(lambda_function.AnotherStationIntentHandler().handle(handler_input))[0] == indian["stream_url"]
 
 
 def test_yes_plays_the_one_station_offered(monkeypatch):

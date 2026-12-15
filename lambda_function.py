@@ -339,13 +339,26 @@ def find_stations_by_language(stations, requested_language):
             matches.append(s)
     return matches
 
-def pick_random_station(stations, language=None, avoid=None):
-    """A random station an Echo can play: in [language] if that has one, and not the one with id
-    [avoid] unless there is nothing else."""
+def pick_random_station(stations):
     available = [s for s in stations if is_playable(s)]
-    others = [s for s in available if station_id(s) != avoid]
-    pool = find_stations_by_language(others, language) or others or available
-    return random.choice(pool) if pool else None
+    return random.choice(available) if available else None
+
+def pick_next_station(stations, language=None, current=None, recent=()):
+    """A random station to follow the one with id [current]: Indian and in [language] if there is
+    one, then from anywhere in [language], then any Indian one, then any. Those with ids in
+    [recent] are passed over while [language] has others. A station with no country listed does not
+    count as Indian here: one was from the Dominican Republic."""
+    def indian(pool):
+        return [s for s in pool if s.get("country") == "India"]
+
+    available = [s for s in stations if is_playable(s)]
+    others = [s for s in available if station_id(s) != current]
+    same = find_stations_by_language(others, language)
+    fresh = [s for s in same if station_id(s) not in recent]
+    for pool in (indian(fresh), fresh, same, indian(others), others, available):
+        if pool:
+            return random.choice(pool)
+    return None
 
 def _play_directive(station, link=0, **state):
     return PlayDirective(
@@ -381,10 +394,16 @@ def _play_response(handler_input, station, speech, card_title="Now Playing", lan
     )
 
 def _another_station(handler_input):
-    """(station, language) for "another station": still in the language asked for, if there was one."""
+    """(station, language) for "another station": still in the language asked for, or else the
+    playing station's own, the first if it lists several. The language goes along with the new
+    station, so a run of "next" does not drift through stations in two languages."""
     state = playing_state(handler_input)
+    stations = fetch_stations()
     language = state.get("l")
-    station = pick_random_station(fetch_stations(), language=language, avoid=state.get("i"))
+    if not language:
+        playing = find_by_id(stations, state.get("i")) or {}
+        language = re.split(r"[,/]", playing.get("language") or "")[0].strip() or None
+    station = pick_next_station(stations, language, state.get("i"), state.get("h", []))
     return station, language if station and find_stations_by_language([station], language) else None
 
 def _previous_station(handler_input):
@@ -616,8 +635,7 @@ class AnotherStationIntentHandler(AbstractRequestHandler):
     NextIntent has no real track-list semantics for a live-radio AudioPlayer skill, so "give me a
     different station" is the closest sensible meaning here.
 
-    If the current station came from PlayLanguageIntent, this prefers another one in that language -
-    someone who asked for Hindi radio and says "another one" almost certainly still wants Hindi."""
+    It stays with Indian stations in the language being listened to - see pick_next_station()."""
     PLAYING_PHRASES = ["How about {name}?", "Here's {name}.", "Switching to {name}."]
 
     def can_handle(self, handler_input):
