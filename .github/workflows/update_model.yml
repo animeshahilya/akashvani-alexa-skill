@@ -56,11 +56,24 @@ jobs:
           # The skill has 5 auto-cloned English locales (en-IN, en-US, en-CA, en-AU, en-GB) - all
           # of them need the same model pushed, not just en-IN, or the skill silently falls back
           # to the original empty template on any device not set to English (India).
-          set -e
+          # Amazon sometimes turns one upload down for no lasting reason (en-AU got a 412 on
+          # 2026-12-16 and went through the next day), so each locale gets three tries, and one
+          # that still fails does not cost the others theirs.
+          failed=""
           for locale in en-IN en-US en-CA en-AU en-GB; do
-            echo "=== Deploying interaction model to $locale ==="
-            ask smapi set-interaction-model -s $SKILL_ID -g development -l "$locale" --interaction-model "file:models/en-IN.json"
+            for attempt in 1 2 3; do
+              echo "=== Deploying interaction model to $locale (attempt $attempt) ==="
+              if ask smapi set-interaction-model -s "$SKILL_ID" -g development -l "$locale" --interaction-model "file:models/en-IN.json"; then
+                continue 2
+              fi
+              if [ "$attempt" -lt 3 ]; then sleep 30; fi
+            done
+            failed="$failed $locale"
           done
+          if [ -n "$failed" ]; then
+            echo "::error::Amazon refused the interaction model three times for:$failed"
+            exit 1
+          fi
 
       # GitHub switches off scheduled workflows in a public repo after 60 days without a push
       # (it stopped this one on 2026-11-07). Enabling it again on every run restarts that count.
